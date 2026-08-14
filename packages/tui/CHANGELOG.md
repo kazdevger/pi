@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added image attachments to the editor: `addImage()` inserts an atomic `[Image #N]` marker backed by a compressed payload registry, and `onSubmit` receives the collected attachments in marker order. Markers are single units for cursor movement, deletion (with renumbering), word-wrap, and undo, and are stripped from the submitted text.
 - Added unbound single-line transcript scrolling actions, `tui.altScreen.lineUp` and `tui.altScreen.lineDown`, for fullscreen TUI keybindings ([#7830](https://github.com/earendil-works/pi/issues/7830)).
 - Added incremental primary-scroll-view search to the fullscreen TUI with configurable match styles, `Ctrl+Shift+F`, and next/previous navigation with `Enter`/`Ctrl+G` and `Shift+Enter`/`Ctrl+Shift+G`.
 

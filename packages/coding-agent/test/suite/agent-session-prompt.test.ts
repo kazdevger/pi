@@ -144,6 +144,57 @@ describe("AgentSession prompt characterization", () => {
 		expect(sawImage).toBe(true);
 	});
 
+	it("omits the text block for image-only prompts", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+
+		harness.setResponses([fauxAssistantMessage("ok")]);
+
+		await harness.session.prompt("", {
+			images: [{ type: "image", mimeType: "image/png", data: "ZmFrZQ==" }],
+		});
+
+		const user = harness.session.messages[0];
+		expect(user?.role).toBe("user");
+		const content = user?.role === "user" ? user.content : undefined;
+		expect(typeof content).not.toBe("string");
+		const parts = (content as Array<{ type: string }>).filter((p) => p.type === "text" || p.type === "image");
+		expect(parts.some((part) => part.type === "image")).toBe(true);
+		expect(parts.some((part) => part.type === "text")).toBe(false);
+	});
+
+	it("keeps the empty text block for text-only empty prompts", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+
+		harness.setResponses([fauxAssistantMessage("ok")]);
+
+		await harness.session.prompt("");
+
+		const user = harness.session.messages[0];
+		expect(user?.role).toBe("user");
+		const content = user?.role === "user" ? user.content : undefined;
+		expect(typeof content).not.toBe("string");
+		expect(content as Array<{ type: string; text?: string }>).toEqual([{ type: "text", text: "" }]);
+	});
+
+	it("keeps the empty text block for an empty prompt with an empty image list", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+
+		harness.setResponses([fauxAssistantMessage("ok")]);
+
+		// An explicitly empty image list must not produce an empty content
+		// array: it normalizes to no images, preserving the empty-text block.
+		await harness.session.prompt("", { images: [] });
+
+		const user = harness.session.messages[0];
+		expect(user?.role).toBe("user");
+		const content = user?.role === "user" ? user.content : undefined;
+		expect(typeof content).not.toBe("string");
+		expect(content as Array<{ type: string; text?: string }>).toEqual([{ type: "text", text: "" }]);
+	});
+
 	it("expands skill commands before sending the prompt", async () => {
 		const tempDir = join(tmpdir(), `pi-skill-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });

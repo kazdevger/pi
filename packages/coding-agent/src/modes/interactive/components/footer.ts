@@ -1,5 +1,5 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
@@ -29,6 +29,24 @@ export function formatTokens(count: number): string {
 	return `${Math.round(count / 1000000)}M`;
 }
 
+/**
+ * Format elapsed milliseconds as a compact stopwatch string for footer display.
+ * Units with a value of zero are omitted: 45s, 3m:05s, 1h:5m:30s.
+ */
+export function formatElapsedTime(ms: number): string {
+	const totalSeconds = Math.floor(ms / 1000);
+	const hours = Math.floor(totalSeconds / 3600);
+	const minutes = Math.floor((totalSeconds % 3600) / 60);
+	const seconds = totalSeconds % 60;
+	if (hours > 0) {
+		return `${hours}h:${minutes}m:${seconds.toString().padStart(2, "0")}s`;
+	}
+	if (minutes > 0) {
+		return `${minutes}m:${seconds.toString().padStart(2, "0")}s`;
+	}
+	return `${seconds}s`;
+}
+
 export function formatCwdForFooter(cwd: string, home: string | undefined): string {
 	if (!home) return cwd;
 
@@ -44,17 +62,21 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 }
 
 /**
- * Footer component that shows pwd, token stats, and context usage.
+ * Footer component that shows pwd, token stats, context usage, and a running-task timer.
  * Computes token/context stats from session, gets git branch and extension statuses from provider.
+ * The timer re-renders every second while an agent run is active.
  */
 export class FooterComponent implements Component {
 	private autoCompactEnabled = true;
 	private session: AgentSession;
 	private footerData: ReadonlyFooterDataProvider;
+	private ui: TUI;
+	private runTickTimer: ReturnType<typeof setInterval> | undefined = undefined;
 
-	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
+	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider, ui: TUI) {
 		this.session = session;
 		this.footerData = footerData;
+		this.ui = ui;
 	}
 
 	setSession(session: AgentSession): void {
@@ -78,7 +100,21 @@ export class FooterComponent implements Component {
 	 * Git watcher cleanup now handled by provider.
 	 */
 	dispose(): void {
-		// Git watcher cleanup handled by provider
+		this.stopRunTickTimer();
+	}
+
+	/** Start/stop the per-second re-render tick that keeps the run timer live. */
+	private ensureRunTickTimer(): void {
+		if (this.runTickTimer === undefined) {
+			this.runTickTimer = setInterval(() => this.ui.requestRender(), 1000);
+		}
+	}
+
+	private stopRunTickTimer(): void {
+		if (this.runTickTimer !== undefined) {
+			clearInterval(this.runTickTimer);
+			this.runTickTimer = undefined;
+		}
 	}
 
 	render(width: number): string[] {
@@ -159,6 +195,21 @@ export class FooterComponent implements Component {
 			contextPercentStr = contextPercentDisplay;
 		}
 		statsParts.push(contextPercentStr);
+
+		// Add running-task timer after the context window indicator.
+		// The timer is always shown once a task has run: live while streaming,
+		// frozen at the most recent task's total when idle.
+		const elapsedMs = this.session.agentRunElapsedMs;
+		if (elapsedMs !== undefined) {
+			statsParts.push(formatElapsedTime(elapsedMs));
+			if (this.session.isStreaming) {
+				this.ensureRunTickTimer();
+			} else {
+				this.stopRunTickTimer();
+			}
+		} else {
+			this.stopRunTickTimer();
+		}
 		if (areExperimentalFeaturesEnabled()) {
 			statsParts.push(`${theme.fg("dim", "•")} ${theme.bold(theme.fg("warning", "xp"))}`);
 		}

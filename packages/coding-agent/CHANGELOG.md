@@ -4,6 +4,9 @@
 
 ### Added
 
+- Added clipboard image paste as a first-class attachment: Ctrl+V with an image on the clipboard attaches it to the current message as an `[Image #N]` marker (one per paste). The payload is compressed on paste (resize + re-encode in a worker); only the compressed bytes are retained and base64 is materialized at send time, with on-demand decode to raw pixels available when needed. Attachments are sent to the model with the message, rendered inline in the transcript when the terminal supports image protocols, and removed with Backspace like any other token.
+- Added the `planner` core tool with Plan Mode vs Build Mode switching (Alt+T / `app.planner.toggle`), structured clarification interviews (TUI panel, RPC dialogs, or plain-text fallback), and plan submission persisted as session entries. Plan mode disables `edit`/`write` and restricts bash to read-only commands for the main agent; background subagents keep full tool access. Mode state survives `/resume`.
+- Added the `modlens` core tool, a vision substitute for text-only models: it sends an image file plus a prompt to the Gemini vision API (`GEMINI_API_KEY`) and returns the answer as text.
 - Added fullscreen transcript search with `Ctrl+Shift+F`, incremental match highlighting, configurable search match theme colors, and next/previous navigation with `Enter`/`Ctrl+G` and `Shift+Enter`/`Ctrl+Shift+G`.
 - Added experimental strict JSON-schema constrained sampling for the default `read`, `bash`, `edit`, and `write` tools under `PI_EXPERIMENTAL=1`.
 - Added a fullscreen exit output setting to choose between printing the final transcript and only a session resume hint.

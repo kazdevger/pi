@@ -1,4 +1,5 @@
 import type { AutocompleteProvider } from "./autocomplete.ts";
+import type { ImageAttachment } from "./components/editor.ts";
 import type { Component } from "./tui.ts";
 
 /**
@@ -26,8 +27,8 @@ export interface EditorComponent extends Component {
 	// Callbacks (required)
 	// =========================================================================
 
-	/** Called when user submits (e.g., Enter key) */
-	onSubmit?: (text: string) => void;
+	/** Called when user submits (e.g., Enter key). `images` carries the draft's attachments. */
+	onSubmit?: (text: string, images?: ImageAttachment[]) => void;
 
 	/** Called when text changes */
 	onChange?: (text: string) => void;
@@ -45,6 +46,18 @@ export interface EditorComponent extends Component {
 
 	/** Insert text at current cursor position */
 	insertTextAtCursor?(text: string): void;
+
+	/**
+	 * Attach an image to the draft, inserting an `[Image #N]` marker.
+	 * The payload is stored compressed and decoded on demand.
+	 */
+	addImage?(attachment: ImageAttachment): void;
+
+	/** Collect attachments for all image markers in the current text. */
+	getImages?(): ImageAttachment[];
+
+	/** Remove registry-backed image markers from text (e.g. for direct submits). */
+	stripImageMarkers?(text: string): string;
 
 	/**
 	 * Get text with any markers expanded (e.g., paste markers).

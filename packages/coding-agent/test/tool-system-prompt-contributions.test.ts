@@ -4,6 +4,7 @@ import { createEditToolDefinition, editToolSystemPromptContribution } from "../s
 import { createFindToolDefinition, findToolSystemPromptContribution } from "../src/core/tools/find.ts";
 import { createGrepToolDefinition, grepToolSystemPromptContribution } from "../src/core/tools/grep.ts";
 import { createLsToolDefinition, lsToolSystemPromptContribution } from "../src/core/tools/ls.ts";
+import { createModlensToolDefinition, modlensToolSystemPromptContribution } from "../src/core/tools/modlens.ts";
 import { createReadToolDefinition, readToolSystemPromptContribution } from "../src/core/tools/read.ts";
 import { createWriteToolDefinition, writeToolSystemPromptContribution } from "../src/core/tools/write.ts";
 
@@ -15,6 +16,7 @@ const cases = [
 	["grep", grepToolSystemPromptContribution, createGrepToolDefinition],
 	["find", findToolSystemPromptContribution, createFindToolDefinition],
 	["ls", lsToolSystemPromptContribution, createLsToolDefinition],
+	["modlens", modlensToolSystemPromptContribution, createModlensToolDefinition],
 ] as const;
 
 describe("built-in tool system prompt contributions", () => {

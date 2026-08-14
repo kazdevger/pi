@@ -203,6 +203,92 @@ describe("AgentSession queue characterization", () => {
 		]);
 	});
 
+	it("queues image-only steering with image content and no text entry", async () => {
+		const waiting = await createWaitingHarness();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+		let lastUserContent: Array<{ type: string }> = [];
+
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			(context) => {
+				const users = context.messages.filter((message) => message.role === "user");
+				lastUserContent = users[users.length - 1]!.content as Array<{ type: string }>;
+				return fauxAssistantMessage("handled steer");
+			},
+		]);
+
+		await waitForToolStart;
+		await harness.session.steer("", [{ type: "image", mimeType: "image/png", data: "ZmFrZQ==" }]);
+		expect(harness.session.getSteeringMessages()).toEqual([]);
+		releaseToolExecution();
+		await promptPromise;
+
+		expect(lastUserContent.some((part) => part.type === "image")).toBe(true);
+		expect(lastUserContent.some((part) => part.type === "text")).toBe(false);
+	});
+
+	it("queues image-only follow-ups with image content and no text entry", async () => {
+		const waiting = await createWaitingHarness();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("original turn complete"),
+			fauxAssistantMessage("handled follow-up"),
+		]);
+
+		await waitForToolStart;
+		await harness.session.followUp("", [{ type: "image", mimeType: "image/png", data: "ZmFrZQ==" }]);
+		expect(harness.session.getFollowUpMessages()).toEqual([]);
+		releaseToolExecution();
+		await promptPromise;
+
+		const delivered = harness.session.messages.find(
+			(message) =>
+				message.role === "user" &&
+				typeof message.content !== "string" &&
+				message.content.some((part) => part.type === "image"),
+		);
+		expect(delivered).toBeDefined();
+		const parts = delivered?.role === "user" ? (delivered.content as Array<{ type: string }>) : [];
+		expect(parts.some((part) => part.type === "text")).toBe(false);
+	});
+
+	it("does not enqueue or deliver an empty steering message", async () => {
+		const waiting = await createWaitingHarness();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+
+		harness.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
+
+		await waitForToolStart;
+		await harness.session.steer("");
+		expect(harness.session.getSteeringMessages()).toEqual([]);
+		releaseToolExecution();
+		await promptPromise;
+
+		// No phantom empty user message was delivered.
+		expect(getUserTexts(harness)).toEqual(["start"]);
+	});
+
+	it("does not enqueue or deliver an empty follow-up message", async () => {
+		const waiting = await createWaitingHarness();
+		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;
+		harnesses.push(harness);
+
+		harness.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
+
+		await waitForToolStart;
+		await harness.session.followUp("");
+		expect(harness.session.getFollowUpMessages()).toEqual([]);
+		releaseToolExecution();
+		await promptPromise;
+
+		expect(getUserTexts(harness)).toEqual(["start"]);
+	});
+
 	it("delivers all steering messages in one batch in all mode", async () => {
 		const waiting = await createWaitingHarness();
 		const { harness, waitForToolStart, promptPromise, releaseToolExecution } = waiting;

@@ -107,6 +107,13 @@ import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import { type BuildSystemPromptOptions, buildSystemPrompt } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
+import {
+	PLANNER_CONTEXT_CUSTOM_TYPE,
+	PLANNER_MODE_PROMPT,
+	type PlannerMode,
+	type PlannerOperations,
+} from "./tools/planner.ts";
+import { isSafeCommand, isSubagentProcess } from "./tools/planner-safety.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, createUsageTotals } from "./usage-totals.ts";
 
@@ -313,6 +320,8 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
+	private _agentRunStartTime: number | undefined = undefined;
+	private _lastRunElapsedMs: number | undefined = undefined;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
@@ -374,6 +383,11 @@ export class AgentSession {
 	private _baseSystemPromptOptions!: BuildSystemPromptOptions;
 	private _systemPromptOverride?: string;
 
+	// Planner plan/build mode state. Persisted as a "planner-mode" session entry
+	// so it survives /resume. Enforcement is skipped for subagent processes.
+	private _plannerMode: PlannerMode = "build";
+	private _plannerToolsBeforePlan: string[] | undefined;
+
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
 		this.sessionManager = config.sessionManager;
@@ -395,11 +409,28 @@ export class AgentSession {
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
+		this._installPlannerContextFilter();
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
 			includeAllExtensionTools: true,
 		});
+
+		// Restore persisted planner mode (plan/build) from the session file.
+		// Skipped for subagent processes: they always start in build mode so
+		// background tasks are never blocked by inherited plan-mode state.
+		if (!isSubagentProcess()) {
+			const entries = this.sessionManager.getEntries();
+			const last = [...entries]
+				.reverse()
+				.find((e) => e.type === "custom" && (e as { customType?: string }).customType === "planner-mode") as
+				| { data?: { mode?: PlannerMode } }
+				| undefined;
+			if (last?.data?.mode === "plan" || last?.data?.mode === "build") {
+				this._plannerMode = last.data.mode;
+				this._applyPlannerModeTools(last.data.mode);
+			}
+		}
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -478,6 +509,19 @@ export class AgentSession {
 	 */
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = async ({ toolCall, args }) => {
+			// Planner plan mode: block non-read-only bash for the main agent.
+			// Subagent processes (PI_SUBAGENT_DEPTH) are exempt so background
+			// tasks keep full tool access while the main agent plans.
+			if (this._plannerMode === "plan" && !isSubagentProcess() && toolCall.name === "bash") {
+				const command = (args as { command?: string }).command;
+				if (typeof command === "string" && !isSafeCommand(command)) {
+					return {
+						block: true,
+						reason: `Planner plan mode: command blocked (read-only commands only). Switch with Alt+T or planner action "build".\nCommand: ${command}`,
+					};
+				}
+			}
+
 			const runner = this._extensionRunner;
 			if (!runner.hasHandlers("tool_call")) {
 				return undefined;
@@ -555,6 +599,78 @@ export class AgentSession {
 		};
 	}
 
+	/**
+	 * Filter stale planner-context custom messages out of the LLM context
+	 * when plan mode is not active (mirrors the old planask extension's
+	 * context event handler).
+	 */
+	private _installPlannerContextFilter(): void {
+		const originalTransformContext = this.agent.transformContext;
+		this.agent.transformContext = async (messages, signal) => {
+			const filtered =
+				this._plannerMode === "plan"
+					? messages
+					: messages.filter((m) => (m as { customType?: string }).customType !== PLANNER_CONTEXT_CUSTOM_TYPE);
+			return originalTransformContext ? originalTransformContext(filtered, signal) : filtered;
+		};
+	}
+
+	// =========================================================================
+	// Planner Mode
+	// =========================================================================
+
+	/** Current planner mode: "plan" (planning only) or "build" (full access). */
+	getPlannerMode(): PlannerMode {
+		return this._plannerMode;
+	}
+
+	/**
+	 * Switch planner mode. Persists the mode as a "planner-mode" session entry
+	 * (survives /resume) and, when entering plan mode, removes edit/write from
+	 * the active tools. Subagent processes are exempt from tool removal so
+	 * background tasks keep full tool access.
+	 */
+	setPlannerMode(mode: PlannerMode): void {
+		if (mode === this._plannerMode) return;
+		this._applyPlannerMode(mode);
+	}
+
+	private _applyPlannerMode(mode: PlannerMode): void {
+		if (mode === this._plannerMode) return;
+		this._plannerMode = mode;
+		this.sessionManager.appendCustomEntry("planner-mode", { mode });
+		this._applyPlannerModeTools(mode);
+	}
+
+	/** Apply/restore the tool filtering for a planner mode. Subagents are exempt. */
+	private _applyPlannerModeTools(mode: PlannerMode): void {
+		if (isSubagentProcess()) return;
+
+		if (mode === "plan") {
+			if (this._plannerToolsBeforePlan === undefined) {
+				this._plannerToolsBeforePlan = this.getActiveToolNames();
+			}
+			this.setActiveToolsByName(this._plannerToolsBeforePlan.filter((t) => t !== "edit" && t !== "write"));
+		} else {
+			const restore = this._plannerToolsBeforePlan;
+			this._plannerToolsBeforePlan = undefined;
+			this.setActiveToolsByName(restore ?? this.getActiveToolNames());
+		}
+	}
+
+	/**
+	 * Planner operations bound to this session, wired into the planner tool.
+	 */
+	private _createPlannerOperations(): PlannerOperations {
+		return {
+			getMode: () => this._plannerMode,
+			setMode: (mode) => this.setPlannerMode(mode),
+			appendEntry: (customType, data) => {
+				this.sessionManager.appendCustomEntry(customType, data);
+			},
+		};
+	}
+
 	// =========================================================================
 	// Event Subscription
 	// =========================================================================
@@ -595,6 +711,10 @@ export class AgentSession {
 
 	private async _emitAgentSettled(): Promise<void> {
 		this._isAgentRunActive = false;
+		if (this._agentRunStartTime !== undefined) {
+			this._lastRunElapsedMs = performance.now() - this._agentRunStartTime;
+		}
+		this._agentRunStartTime = undefined;
 		try {
 			await this._extensionRunner.emit({ type: "agent_settled" });
 			this._emit({ type: "agent_settled" });
@@ -884,6 +1004,14 @@ export class AgentSession {
 		return !this._isAgentRunActive;
 	}
 
+	/** Elapsed time of the current agent run, or of the most recent completed run. Undefined before any run. */
+	get agentRunElapsedMs(): number | undefined {
+		if (this._agentRunStartTime !== undefined) {
+			return performance.now() - this._agentRunStartTime;
+		}
+		return this._lastRunElapsedMs;
+	}
+
 	/** Current effective system prompt (includes any per-turn extension modifications) */
 	get systemPrompt(): string {
 		return this.agent.state.systemPrompt;
@@ -1062,6 +1190,7 @@ export class AgentSession {
 
 	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
 		this._isAgentRunActive = true;
+		this._agentRunStartTime = performance.now();
 		try {
 			await this.agent.prompt(messages);
 			while (await this._handlePostAgentRun()) {
@@ -1156,6 +1285,12 @@ export class AgentSession {
 				}
 			}
 
+			// Normalize an empty image list; [] is truthy and would otherwise
+			// bypass the empty-content guard below and build an empty array.
+			if (currentImages?.length === 0) {
+				currentImages = undefined;
+			}
+
 			// Expand skill commands (/skill:name args) and prompt templates (/template args)
 			let expandedText = currentText;
 			if (expandPromptTemplates) {
@@ -1212,8 +1347,14 @@ export class AgentSession {
 			// Build messages array (custom message if any, then user message)
 			messages = [];
 
-			// Add user message
-			const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+			// Add user message. The text block is omitted when the message carries
+			// only image attachments (empty text blocks are rejected by providers);
+			// text-only prompts keep their previous empty-text-block behavior so
+			// the content array is never empty.
+			const userContent: (TextContent | ImageContent)[] = [];
+			if (expandedText || !currentImages) {
+				userContent.push({ type: "text", text: expandedText });
+			}
 			if (currentImages) {
 				userContent.push(...currentImages);
 			}
@@ -1249,6 +1390,17 @@ export class AgentSession {
 						timestamp: Date.now(),
 					});
 				}
+			}
+			// Planner plan mode: inject the plan-mode context for the main agent.
+			// Subagent processes are exempt so background tasks run unrestricted.
+			if (this._plannerMode === "plan" && !isSubagentProcess()) {
+				messages.push({
+					role: "custom",
+					customType: PLANNER_CONTEXT_CUSTOM_TYPE,
+					content: PLANNER_MODE_PROMPT,
+					display: false,
+					timestamp: Date.now(),
+				});
 			}
 			// Apply extension-modified system prompt, or reset to base
 			if (result?.systemPrompt !== undefined) {
@@ -1341,6 +1493,12 @@ export class AgentSession {
 	 * @throws Error if text is an extension command
 	 */
 	async steer(text: string, images?: ImageContent[]): Promise<void> {
+		// Normalize an empty image list; [] is truthy and would bypass the
+		// empty-content guard in _queueSteer.
+		if (images?.length === 0) {
+			images = undefined;
+		}
+
 		// Check for extension commands (cannot be queued)
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -1361,6 +1519,12 @@ export class AgentSession {
 	 * @throws Error if text is an extension command
 	 */
 	async followUp(text: string, images?: ImageContent[]): Promise<void> {
+		// Normalize an empty image list; [] is truthy and would bypass the
+		// empty-content guard in _queueFollowUp.
+		if (images?.length === 0) {
+			images = undefined;
+		}
+
 		// Check for extension commands (cannot be queued)
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -1377,9 +1541,21 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
+		// Nothing to deliver: an empty message with no attachments must not
+		// enqueue text or produce an empty content array.
+		if (!text && !images?.length) {
+			return;
+		}
+		// Image-only messages queue no text; skip the empty entry so the
+		// pending-message display and getSteeringMessages() stay clean.
+		if (text) {
+			this._steeringMessages.push(text);
+		}
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
+		const content: (TextContent | ImageContent)[] = [];
+		if (text) {
+			content.push({ type: "text", text });
+		}
 		if (images) {
 			content.push(...images);
 		}
@@ -1394,9 +1570,21 @@ export class AgentSession {
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._followUpMessages.push(text);
+		// Nothing to deliver: an empty message with no attachments must not
+		// enqueue text or produce an empty content array.
+		if (!text && !images?.length) {
+			return;
+		}
+		// Image-only messages queue no text; skip the empty entry so the
+		// pending-message display and getFollowUpMessages() stay clean.
+		if (text) {
+			this._followUpMessages.push(text);
+		}
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
+		const content: (TextContent | ImageContent)[] = [];
+		if (text) {
+			content.push({ type: "text", text });
+		}
 		if (images) {
 			content.push(...images);
 		}
@@ -2571,6 +2759,7 @@ export class AgentSession {
 			: createAllToolDefinitions(this._cwd, {
 					read: { autoResizeImages },
 					bash: { commandPrefix: shellCommandPrefix, shellPath },
+					planner: { operations: this._createPlannerOperations() },
 				});
 
 		this._baseToolDefinitions = new Map(
@@ -2599,7 +2788,7 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: ["read", "bash", "edit", "write"];
+			: ["read", "bash", "edit", "write", "planner"];
 		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
 			activeToolNames: baseActiveToolNames,

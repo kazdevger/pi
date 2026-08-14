@@ -1,8 +1,8 @@
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
-import { FooterComponent, formatCwdForFooter } from "../src/modes/interactive/components/footer.ts";
+import { FooterComponent, formatCwdForFooter, formatElapsedTime } from "../src/modes/interactive/components/footer.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
@@ -25,6 +25,8 @@ function createSession(options: {
 	compactionUsage?: AssistantUsage;
 	toolUsage?: AssistantUsage;
 	usingSubscription?: boolean;
+	streaming?: boolean;
+	runElapsedMs?: number;
 }): AgentSession {
 	const usage = options.usage;
 	const entries: Array<Record<string, unknown>> = [];
@@ -82,6 +84,8 @@ function createSession(options: {
 		modelRuntime: {
 			isUsingSubscription: () => options.usingSubscription ?? false,
 		},
+		isStreaming: options.streaming ?? false,
+		agentRunElapsedMs: options.runElapsedMs,
 	};
 
 	return session as unknown as AgentSession;
@@ -100,6 +104,30 @@ function createFooterData(providerCount: number): ReadonlyFooterDataProvider {
 
 	return provider;
 }
+
+function createFakeUi(): TUI {
+	return { requestRender: () => {} } as unknown as TUI;
+}
+
+describe("formatElapsedTime", () => {
+	it("formats sub-minute durations as plain seconds", () => {
+		expect(formatElapsedTime(0)).toBe("0s");
+		expect(formatElapsedTime(999)).toBe("0s");
+		expect(formatElapsedTime(45_000)).toBe("45s");
+		expect(formatElapsedTime(59_900)).toBe("59s");
+	});
+
+	it("formats minute durations with zero-padded seconds", () => {
+		expect(formatElapsedTime(60_000)).toBe("1m:00s");
+		expect(formatElapsedTime(65_000)).toBe("1m:05s");
+		expect(formatElapsedTime(192_000)).toBe("3m:12s");
+	});
+
+	it("formats hour durations without padding minutes", () => {
+		expect(formatElapsedTime(3_600_000)).toBe("1h:0m:00s");
+		expect(formatElapsedTime(3_725_000)).toBe("1h:2m:05s");
+	});
+});
 
 describe("formatCwdForFooter", () => {
 	it("does not abbreviate sibling paths that share the home prefix", () => {
@@ -120,7 +148,7 @@ describe("FooterComponent width handling", () => {
 	it("keeps all lines within width for wide session names", () => {
 		const width = 93;
 		const session = createSession({ sessionName: "한글".repeat(30) });
-		const footer = new FooterComponent(session, createFooterData(1));
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 
 		const lines = footer.render(width);
 		for (const line of lines) {
@@ -144,7 +172,7 @@ describe("FooterComponent width handling", () => {
 				cost: { total: 1.234 },
 			},
 		});
-		const footer = new FooterComponent(session, createFooterData(2));
+		const footer = new FooterComponent(session, createFooterData(2), createFakeUi());
 
 		const lines = footer.render(width);
 		for (const line of lines) {
@@ -184,7 +212,7 @@ describe("FooterComponent width handling", () => {
 				cost: { total: 0.375 },
 			},
 		});
-		const footer = new FooterComponent(session, createFooterData(1));
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 
 		const statsLine = stripAnsi(footer.render(120)[1]);
 		expect(statsLine).toContain("$1.250");
@@ -201,7 +229,7 @@ describe("FooterComponent width handling", () => {
 				cost: { total: 0.001 },
 			},
 		});
-		const footer = new FooterComponent(session, createFooterData(1));
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 
 		const statsLine = stripAnsi(footer.render(120)[1]);
 		expect(statsLine).toContain("CH25.0%");
@@ -219,14 +247,14 @@ describe("FooterComponent width handling", () => {
 				cost: { total: 1.234 },
 			},
 		});
-		const footer = new FooterComponent(session, createFooterData(1));
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 
 		expect(stripAnsi(footer.render(120)[1])).toContain("$1.234 (sub)");
 	});
 
 	it("marks explicitly identified subscription auth", () => {
 		const session = createSession({ sessionName: "", provider: "anthropic", usingSubscription: true });
-		const footer = new FooterComponent(session, createFooterData(1));
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 
 		expect(stripAnsi(footer.render(120)[1])).toContain("$0.000 (sub)");
 	});
@@ -243,10 +271,34 @@ describe("FooterComponent width handling", () => {
 				cost: { total: 1.234 },
 			},
 		});
-		const footer = new FooterComponent(session, createFooterData(1));
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 		const stats = stripAnsi(footer.render(120)[1]);
 
 		expect(stats).toContain("$1.234");
 		expect(stats).not.toContain("(sub)");
+	});
+
+	it("shows the running-task timer after the context window indicator", () => {
+		const session = createSession({ sessionName: "", streaming: true, runElapsedMs: 192_000 });
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
+
+		const statsLine = stripAnsi(footer.render(120)[1]);
+		expect(statsLine).toContain("12.3%/200k (auto) 3m:12s");
+	});
+
+	it("omits the timer before any task has run", () => {
+		const session = createSession({ sessionName: "", streaming: false });
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
+
+		const statsLine = stripAnsi(footer.render(120)[1]);
+		expect(statsLine).not.toMatch(/\(auto\)\s+(\d+s|\d+m:\d+s|\d+h:\d+m:\d+s)/);
+	});
+
+	it("keeps showing the elapsed time of the most recent task when idle", () => {
+		const session = createSession({ sessionName: "", streaming: false, runElapsedMs: 192_000 });
+		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
+
+		const statsLine = stripAnsi(footer.render(120)[1]);
+		expect(statsLine).toContain("12.3%/200k (auto) 3m:12s");
 	});
 });

@@ -305,7 +305,7 @@ ${chalk.bold("Options:")}
   --help, -h                     Show this help
   --version, -v                  Show version number
 
-Extensions can register additional flags (e.g., --plan from plan-mode extension).${extensionFlagsText}
+Extensions can register additional flags (e.g., --plan from a custom extension).${extensionFlagsText}
 
 ${chalk.bold("Examples:")}
   # Print a provider API key for an external client

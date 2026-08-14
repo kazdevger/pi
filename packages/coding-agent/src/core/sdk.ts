@@ -23,6 +23,7 @@ import {
 	createFindTool,
 	createGrepTool,
 	createLsTool,
+	createModlensTool,
 	createReadOnlyTools,
 	createReadTool,
 	createWriteTool,
@@ -125,6 +126,7 @@ export {
 	createGrepTool,
 	createFindTool,
 	createLsTool,
+	createModlensTool,
 };
 
 // Helper Functions

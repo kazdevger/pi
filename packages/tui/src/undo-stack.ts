@@ -1,15 +1,19 @@
 /**
  * Generic undo stack with clone-on-push semantics.
  *
- * Stores deep clones of state snapshots. Popped snapshots are returned
+ * Stores clones of state snapshots. Popped snapshots are returned
  * directly (no re-cloning) since they are already detached.
  */
 export class UndoStack<S> {
 	private stack: S[] = [];
 
-	/** Push a deep clone of the given state onto the stack. */
-	push(state: S): void {
-		this.stack.push(structuredClone(state));
+	/**
+	 * Push a clone of the given state onto the stack. Defaults to a deep
+	 * clone; callers may supply a cheaper custom cloner (e.g. for payloads
+	 * that are immutable and can be shared by reference).
+	 */
+	push(state: S, clone: (state: S) => S = structuredClone): void {
+		this.stack.push(clone(state));
 	}
 
 	/** Pop and return the most recent snapshot, or undefined if empty. */

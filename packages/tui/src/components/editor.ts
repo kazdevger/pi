@@ -29,20 +29,56 @@ function isPasteMarker(segment: string): boolean {
 	return segment.length >= 10 && PASTE_MARKER_SINGLE.test(segment);
 }
 
+/** Regex matching image attachment markers like `[Image #1]`. */
+const IMAGE_MARKER_REGEX = /\[Image #(\d+)\]/g;
+
+/** Non-global version for single-segment testing. */
+const IMAGE_MARKER_SINGLE = /^\[Image #(\d+)\]$/;
+
+/** Check if a segment is an image marker (i.e. was merged by segmentWithMarkers). */
+function isImageMarker(segment: string): boolean {
+	return IMAGE_MARKER_SINGLE.test(segment);
+}
+
+/** Check if a segment is an atomic marker (paste or image). */
+function isAtomicMarker(segment: string): boolean {
+	return isPasteMarker(segment) || isImageMarker(segment);
+}
+
+/**
+ * An image attached to the current editor draft.
+ * `bytes` holds the encoded (compressed) payload; width/height are the
+ * decoded pixel dimensions. The payload is only decoded (decompressed) when
+ * needed, e.g. for terminal rendering or when converting to a provider
+ * image block on submit.
+ */
+export interface ImageAttachment {
+	bytes: Uint8Array;
+	mimeType: string;
+	width: number;
+	height: number;
+}
+
 /**
  * A segmenter that wraps Intl.Segmenter and merges graphemes that fall
- * within paste markers into single atomic segments.  This makes cursor
- * movement, deletion, word-wrap, etc. treat paste markers as single units.
+ * within paste markers and image attachment markers into single atomic
+ * segments.  This makes cursor movement, deletion, word-wrap, etc. treat
+ * markers as single units.
  *
- * Only markers whose numeric ID exists in `validIds` are merged.
+ * Only markers whose numeric ID exists in the corresponding valid set are
+ * merged.
  */
 function segmentWithMarkers(
 	text: string,
 	baseSegmenter: Intl.Segmenter,
-	validIds: Set<number>,
+	validPasteIds: Set<number>,
+	validImageIds: Set<number>,
 ): Iterable<Intl.SegmentData> {
-	// Fast path: no paste markers in the text or no valid IDs.
-	if (validIds.size === 0 || !text.includes("[paste #")) {
+	// Fast path: no markers in the text or no valid IDs.
+	if (
+		(validPasteIds.size === 0 || !text.includes("[paste #")) &&
+		(validImageIds.size === 0 || !text.includes("[Image #"))
+	) {
 		return baseSegmenter.segment(text);
 	}
 
@@ -50,9 +86,22 @@ function segmentWithMarkers(
 	const markers: Array<{ start: number; end: number }> = [];
 	for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
 		const id = Number.parseInt(m[1]!, 10);
-		if (!validIds.has(id)) continue;
+		if (!validPasteIds.has(id)) continue;
 		markers.push({ start: m.index, end: m.index + m[0].length });
 	}
+	for (const m of text.matchAll(IMAGE_MARKER_REGEX)) {
+		const id = Number.parseInt(m[1]!, 10);
+		if (!validImageIds.has(id)) continue;
+		markers.push({ start: m.index, end: m.index + m[0].length });
+	}
+
+	// Both marker types are concatenated above without positional order;
+	// without sorting, a marker later in the array can be skipped when an
+	// earlier marker's span shadows it (e.g. an image marker before a paste
+	// marker on the same line). Sort by start so atomicity holds regardless
+	// of marker type or order.
+	markers.sort((a, b) => a.start - b.start);
+
 	if (markers.length === 0) {
 		return baseSegmenter.segment(text);
 	}
@@ -137,7 +186,7 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		const grapheme = seg.segment;
 		const gWidth = visibleWidth(grapheme);
 		const charIndex = seg.index;
-		const isWs = !isPasteMarker(grapheme) && isWhitespaceChar(grapheme);
+		const isWs = !isAtomicMarker(grapheme) && isWhitespaceChar(grapheme);
 
 		// Overflow check before advancing.
 		if (currentWidth + gWidth > maxWidth) {
@@ -186,12 +235,12 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		// or at a boundary where either side is CJK (CJK allows breaking
 		// between any adjacent characters).
 		const next = segments[i + 1];
-		if (isWs && next && (isPasteMarker(next.segment) || !isWhitespaceChar(next.segment))) {
+		if (isWs && next && (isAtomicMarker(next.segment) || !isWhitespaceChar(next.segment))) {
 			wrapOppIndex = next.index;
 			wrapOppWidth = currentWidth;
 		} else if (!isWs && next && !isWhitespaceChar(next.segment)) {
-			const isCjk = !isPasteMarker(grapheme) && cjkBreakRegex.test(grapheme);
-			const nextIsCjk = !isPasteMarker(next.segment) && cjkBreakRegex.test(next.segment);
+			const isCjk = !isAtomicMarker(grapheme) && cjkBreakRegex.test(grapheme);
+			const nextIsCjk = !isAtomicMarker(next.segment) && cjkBreakRegex.test(next.segment);
 			if (isCjk || nextIsCjk) {
 				wrapOppIndex = next.index;
 				wrapOppWidth = currentWidth;
@@ -212,11 +261,13 @@ interface EditorState {
 	cursorCol: number;
 }
 
-/** Undo snapshot: editor text state plus the paste registry. */
+/** Undo snapshot: editor text state plus the paste and image registries. */
 interface EditorSnapshot {
 	state: EditorState;
 	pastes: Map<number, string>;
 	pasteCounter: number;
+	images: Map<number, ImageAttachment>;
+	imageCounter: number;
 }
 
 interface LayoutLine {
@@ -309,6 +360,11 @@ export class Editor implements Component, Focusable {
 	private pastes: Map<number, string> = new Map();
 	private pasteCounter: number = 0;
 
+	// Image attachment tracking: markers in the text reference attachments
+	// held here (compressed bytes only, decoded on demand).
+	private images: Map<number, ImageAttachment> = new Map();
+	private imageCounter: number = 0;
+
 	// Bracketed paste mode buffering
 	private pasteBuffer: string = "";
 	private isInPaste: boolean = false;
@@ -338,7 +394,7 @@ export class Editor implements Component, Focusable {
 	// Undo support
 	private undoStack = new UndoStack<EditorSnapshot>();
 
-	public onSubmit?: (text: string) => void;
+	public onSubmit?: (text: string, images?: ImageAttachment[]) => void;
 	public onChange?: (text: string) => void;
 	public disableSubmit: boolean = false;
 
@@ -357,9 +413,19 @@ export class Editor implements Component, Focusable {
 		return new Set(this.pastes.keys());
 	}
 
-	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
+	/** Set of currently valid image IDs, for marker-aware segmentation. */
+	private validImageIds(): Set<number> {
+		return new Set(this.images.keys());
+	}
+
+	/** Segment text with marker awareness, only merging markers with valid IDs. */
 	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
-		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+		return segmentWithMarkers(
+			text,
+			mode === "word" ? wordSegmenter : graphemeSegmenter,
+			this.validPasteIds(),
+			this.validImageIds(),
+		);
 	}
 
 	getPaddingX(): number {
@@ -1030,6 +1096,8 @@ export class Editor implements Component, Focusable {
 		}
 		this.pastes.clear();
 		this.pasteCounter = 0;
+		this.images.clear();
+		this.imageCounter = 0;
 		this.setTextInternal(normalized);
 	}
 
@@ -1045,6 +1113,63 @@ export class Editor implements Component, Focusable {
 		this.lastAction = null;
 		this.exitHistoryBrowsing();
 		this.insertTextAtCursorInternal(text);
+	}
+
+	/**
+	 * Attach an image to the current draft.
+	 *
+	 * Registers the (compressed) attachment and inserts an atomic `[Image #N]`
+	 * marker at the cursor position. Each paste gets the next number, so a
+	 * draft with three pasted images shows `[Image #1] [Image #2] [Image #3]`.
+	 * The payload stays compressed in the registry; it is only decoded when
+	 * collected on submit or rendered by the terminal.
+	 */
+	addImage(attachment: ImageAttachment): void {
+		if (!attachment || attachment.bytes.length === 0) return;
+		this.cancelAutocomplete();
+		this.pushUndoSnapshot();
+		this.lastAction = null;
+		this.exitHistoryBrowsing();
+
+		this.imageCounter++;
+		const id = this.imageCounter;
+		this.images.set(id, attachment);
+		this.insertTextAtCursorInternal(`[Image #${id}]`);
+	}
+
+	/**
+	 * Collect the attachments for all image markers currently present in the
+	 * editor text, in order of appearance. Duplicate markers for the same
+	 * attachment are returned once per occurrence. Orphaned registry entries
+	 * (markers removed by non-backspace deletes) are dropped so the registry
+	 * mirrors the text.
+	 */
+	getImages(): ImageAttachment[] {
+		const text = this.state.lines.join("\n");
+		const found = new Set<number>();
+		const result: ImageAttachment[] = [];
+		for (const m of text.matchAll(IMAGE_MARKER_REGEX)) {
+			const id = Number.parseInt(m[1]!, 10);
+			const attachment = this.images.get(id);
+			if (!attachment) continue;
+			found.add(id);
+			result.push(attachment);
+		}
+		for (const id of [...this.images.keys()]) {
+			if (!found.has(id)) this.images.delete(id);
+		}
+		return result;
+	}
+
+	/**
+	 * Remove registry-backed image markers from text. Used by submit paths
+	 * that bypass submitValue() (e.g. follow-up). Manually typed `[Image #N]`
+	 * text without a registry entry is left untouched.
+	 */
+	stripImageMarkers(text: string): string {
+		return text.replace(IMAGE_MARKER_REGEX, (fullMatch, idGroup) =>
+			this.images.has(Number.parseInt(idGroup, 10)) ? "" : fullMatch,
+		);
 	}
 
 	/**
@@ -1271,18 +1396,32 @@ export class Editor implements Component, Focusable {
 
 	private submitValue(): void {
 		this.cancelAutocomplete();
-		const result = this.expandPasteMarkers(this.state.lines.join("\n")).trim();
+		let result = this.expandPasteMarkers(this.state.lines.join("\n"));
+
+		// Extract image attachments in marker order, stripping the markers
+		// from the submitted text. Manually typed `[Image #N]` text without a
+		// registry entry is left untouched.
+		const images: ImageAttachment[] = [];
+		result = result.replace(IMAGE_MARKER_REGEX, (fullMatch, idGroup) => {
+			const attachment = this.images.get(Number.parseInt(idGroup, 10));
+			if (!attachment) return fullMatch;
+			images.push(attachment);
+			return "";
+		});
+		result = result.trim();
 
 		this.state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.pastes.clear();
 		this.pasteCounter = 0;
+		this.images.clear();
+		this.imageCounter = 0;
 		this.exitHistoryBrowsing();
 		this.scrollOffset = 0;
 		this.undoStack.clear();
 		this.lastAction = null;
 
 		if (this.onChange) this.onChange("");
-		if (this.onSubmit) this.onSubmit(result);
+		if (this.onSubmit) this.onSubmit(result, images.length > 0 ? images : undefined);
 	}
 
 	private handleBackspace(): void {
@@ -1305,6 +1444,7 @@ export class Editor implements Component, Focusable {
 			if (isPastedSegmented) {
 				// This contains the id part e.g 4 from [paste #4 +123 lines]
 				const targetId = Number(isPastedSegmented[1]);
+				const validIds = new Set(this.pastes.keys());
 				this.pastes.delete(targetId);
 				this.pasteCounter--;
 
@@ -1318,11 +1458,39 @@ export class Editor implements Component, Focusable {
 				}
 
 				// Renumber markers with ids greater than the removed one.
+				// Manually typed markers without a registry entry stay untouched.
 				this.state.lines = this.state.lines.map((line) =>
 					line.replace(PASTE_MARKER_REGEX, (fullMatch, idGroup, suffixGroup) => {
 						const x = Number(idGroup);
-						if (x <= targetId) return fullMatch;
+						if (x <= targetId || !validIds.has(x)) return fullMatch;
 						return `[paste #${x - 1}${suffixGroup}]`;
+					}),
+				);
+			}
+
+			const isImageSegmented = IMAGE_MARKER_SINGLE.exec(lastGrapheme.segment);
+			if (isImageSegmented) {
+				const targetId = Number(isImageSegmented[1]);
+				const validIds = new Set(this.images.keys());
+				this.images.delete(targetId);
+				this.imageCounter--;
+
+				// Shift registry entries down in ascending id order, independent
+				// of marker order in the text ([Image #3] becomes [Image #2] when
+				// [Image #1] is removed).
+				const higherIds = [...this.images.keys()].filter((id) => id > targetId).sort((a, b) => a - b);
+				for (const id of higherIds) {
+					this.images.set(id - 1, this.images.get(id)!);
+					this.images.delete(id);
+				}
+
+				// Renumber markers with ids greater than the removed one.
+				// Manually typed markers without a registry entry stay untouched.
+				this.state.lines = this.state.lines.map((line) =>
+					line.replace(IMAGE_MARKER_REGEX, (fullMatch, idGroup) => {
+						const x = Number(idGroup);
+						if (x <= targetId || !validIds.has(x)) return fullMatch;
+						return `[Image #${x - 1}]`;
 					}),
 				);
 			}
@@ -1895,7 +2063,7 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(
 			findWordBackward(currentLine, this.state.cursorCol, {
 				segment: (text) => this.segment(text, "word"),
-				isAtomicSegment: isPasteMarker,
+				isAtomicSegment: isAtomicMarker,
 			}),
 		);
 	}
@@ -2022,7 +2190,23 @@ export class Editor implements Component, Focusable {
 	}
 
 	private pushUndoSnapshot(): void {
-		this.undoStack.push({ state: this.state, pastes: this.pastes, pasteCounter: this.pasteCounter });
+		const snapshot: EditorSnapshot = {
+			state: this.state,
+			pastes: this.pastes,
+			pasteCounter: this.pasteCounter,
+			images: this.images,
+			imageCounter: this.imageCounter,
+		};
+		this.undoStack.push(snapshot, (s) => ({
+			state: structuredClone(s.state),
+			pastes: new Map(s.pastes),
+			pasteCounter: s.pasteCounter,
+			// Image attachments are immutable after addImage(); share them by
+			// reference so MB-scale payloads are not deep-cloned on every
+			// keystroke snapshot. undo() semantics are unchanged.
+			images: new Map(s.images),
+			imageCounter: s.imageCounter,
+		}));
 	}
 
 	private undo(): void {
@@ -2032,6 +2216,8 @@ export class Editor implements Component, Focusable {
 		Object.assign(this.state, snapshot.state);
 		this.pastes = snapshot.pastes;
 		this.pasteCounter = snapshot.pasteCounter;
+		this.images = snapshot.images;
+		this.imageCounter = snapshot.imageCounter;
 		this.lastAction = null;
 		this.preferredVisualCol = null;
 		if (this.onChange) {
@@ -2066,11 +2252,32 @@ export class Editor implements Component, Focusable {
 
 			if (idx !== -1) {
 				this.state.cursorLine = lineIdx;
-				this.setCursorCol(idx);
+				// Never land inside a paste/image marker: snap to its boundary.
+				this.setCursorCol(this.snapToMarkerBoundary(line, idx, direction));
 				return;
 			}
 		}
 		// No match found - cursor stays in place
+	}
+
+	/**
+	 * Snap a raw column to the boundary of an atomic marker (paste or image)
+	 * when it falls inside one, so character-jump never splits a marker.
+	 */
+	private snapToMarkerBoundary(line: string, col: number, direction: "forward" | "backward"): number {
+		for (const m of line.matchAll(PASTE_MARKER_REGEX)) {
+			if (!this.pastes.has(Number.parseInt(m[1]!, 10))) continue;
+			if (col > m.index && col < m.index + m[0].length) {
+				return direction === "forward" ? m.index + m[0].length : m.index;
+			}
+		}
+		for (const m of line.matchAll(IMAGE_MARKER_REGEX)) {
+			if (!this.images.has(Number.parseInt(m[1]!, 10))) continue;
+			if (col > m.index && col < m.index + m[0].length) {
+				return direction === "forward" ? m.index + m[0].length : m.index;
+			}
+		}
+		return col;
 	}
 
 	private moveWordForwards(): void {
@@ -2089,7 +2296,7 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(
 			findWordForward(currentLine, this.state.cursorCol, {
 				segment: (text) => this.segment(text, "word"),
-				isAtomicSegment: isPasteMarker,
+				isAtomicSegment: isAtomicMarker,
 			}),
 		);
 	}

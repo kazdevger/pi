@@ -9,7 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
-import type { AssistantMessage, ImageContent, Message, Model } from "@earendil-works/pi-ai/compat";
+import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@earendil-works/pi-ai/compat";
 import type {
 	AutocompleteItem,
 	AutocompleteProvider,
@@ -31,6 +31,8 @@ import {
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
+	Image,
+	type ImageAttachment,
 	Markdown,
 	matchesKey,
 	ProcessTerminal,
@@ -103,6 +105,7 @@ import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelo
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { parseGitUrl } from "../../utils/git.ts";
+import { compressImageAttachment, imageAttachmentToContent } from "../../utils/image-attachment.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { getCwdRelativePath } from "../../utils/paths.ts";
 import { getPiUserAgent } from "../../utils/pi-user-agent.ts";
@@ -416,8 +419,8 @@ export class InteractiveMode {
 	private keybindings: KeybindingsManager;
 	private version: string;
 	private isInitialized = false;
-	private onInputCallback?: (text: string) => void;
-	private pendingUserInputs: string[] = [];
+	private onInputCallback?: (text: string, images?: ImageContent[]) => void;
+	private pendingUserInputs: Array<{ text: string; images?: ImageContent[] }> = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private readonly idleStatus = new IdleStatus();
 	private workingMessage: string | undefined = undefined;
@@ -576,10 +579,13 @@ export class InteractiveMode {
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
 		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
-		this.footer = new FooterComponent(this.session, this.footerDataProvider);
+		this.footer = new FooterComponent(this.session, this.footerDataProvider, this.ui);
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		this.footerContainer = new Container();
 		this.footerContainer.addChild(this.footer);
+
+		// Sync planner mode footer status from the restored session state
+		this.syncPlannerStatus();
 
 		// Load hide thinking block setting
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
@@ -900,7 +906,7 @@ export class InteractiveMode {
 		// Accept text while startup completes, but only enable interrupt, exit, and submission feedback.
 		this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
 		this.defaultEditor.onCtrlD = () => this.handleCtrlD();
-		this.defaultEditor.onSubmit = (text) => this.handleStartupSubmit(text);
+		this.defaultEditor.onSubmit = (text, images) => this.handleStartupSubmit(text, images);
 		this.ui.setFocus(this.editor);
 
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
@@ -928,6 +934,7 @@ export class InteractiveMode {
 				hint("app.model.select", "to select model"),
 				hint("app.tools.expand", "to expand tools"),
 				hint("app.thinking.toggle", "to expand thinking"),
+				hint("app.planner.toggle", "to toggle planner plan/build mode"),
 				hint("app.editor.external", "for external editor"),
 				rawKeyHint("/", "for commands"),
 				rawKeyHint("!", "to run bash"),
@@ -1106,9 +1113,9 @@ export class InteractiveMode {
 
 		// Main interactive loop
 		while (true) {
-			const userInput = await this.getUserInput();
+			const userInput = await this.getInputWithImages();
 			try {
-				await this.session.prompt(userInput);
+				await this.session.prompt(userInput.text, { images: userInput.images });
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -1954,6 +1961,9 @@ export class InteractiveMode {
 			return;
 		}
 
+		// Planner status was cleared by resetExtensionUI on session invalidate; re-sync from the new session
+		this.syncPlannerStatus();
+
 		if (!options.renderBeforeBind) {
 			this.subscribeToAgent();
 		}
@@ -2590,6 +2600,13 @@ export class InteractiveMode {
 	 * Pass undefined to restore the default editor.
 	 */
 	private setCustomEditorComponent(factory: EditorFactory | undefined): void {
+		// Image attachments live in the default editor's registry; swapping
+		// editors would turn the markers into literal text and clearing the
+		// custom editor's text on restore would drop the attachments.
+		if ((this.editor.getImages?.().length ?? 0) > 0) {
+			this.showStatus("Remove attached images before switching editors");
+			return;
+		}
 		this.editorComponentFactory = factory;
 
 		// Save text from current editor before switching
@@ -2821,6 +2838,7 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.model.select", () => this.showModelSelector());
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
 		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
+		this.defaultEditor.onAction("app.planner.toggle", () => this.togglePlannerMode());
 		this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
 		this.defaultEditor.onAction("app.message.copy", () => void this.handleCopyCommand({ flashConfirmation: true }));
 		this.defaultEditor.onAction("app.message.followUp", () => this.handleFollowUp());
@@ -2838,8 +2856,10 @@ export class InteractiveMode {
 			}
 		};
 
-		// Handle clipboard paste (triggered on Ctrl+V). Images are attached by path;
-		// otherwise, paste plain text from the system clipboard.
+		// Handle clipboard paste (triggered on Ctrl+V). Images are compressed and
+		// attached as `[Image #N]` markers; a file path is only the fallback for
+		// editors without attachment support. Otherwise, paste plain text from
+		// the system clipboard.
 		this.defaultEditor.onPasteImage = () => {
 			void this.handleClipboardPaste();
 		};
@@ -2863,6 +2883,18 @@ export class InteractiveMode {
 		try {
 			const image = await readClipboardImage();
 			if (image) {
+				// Compress the clipboard image (decode, resize, re-encode in a worker)
+				// and attach it to the editor as an `[Image #N]` marker. Only the
+				// compressed payload is held in memory.
+				const attachment = await compressImageAttachment(image.bytes, image.mimeType);
+				if (attachment && this.editor.addImage) {
+					this.editor.addImage(attachment);
+					this.ui.requestRender();
+					return;
+				}
+
+				// Fallback for editors without attachment support (or when the
+				// image backend is unavailable): paste the image as a file path.
 				const tmpDir = os.tmpdir();
 				const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 				const fileName = `pi-clipboard-${crypto.randomUUID()}.${ext}`;
@@ -2884,15 +2916,33 @@ export class InteractiveMode {
 		}
 	}
 
-	private handleStartupSubmit(text: string): void {
+	private handleStartupSubmit(text: string, images?: ImageAttachment[]): void {
 		this.editor.setText(text);
+		// submitValue() stripped the markers, so re-attach the images.
+		for (const attachment of images ?? []) {
+			this.editor.addImage?.(attachment);
+		}
 		this.showStatus("Startup is still in progress");
 	}
 
 	private setupEditorSubmitHandler(): void {
-		this.defaultEditor.onSubmit = async (text: string) => {
+		this.defaultEditor.onSubmit = async (text: string, images?: ImageAttachment[]) => {
 			text = text.trim();
-			if (!text) return;
+			if (!text && !images?.length) return;
+
+			// Convert attachments to provider image blocks once; every submit
+			// path below (normal, steer, follow-up) carries them.
+			const imageContent = images && images.length > 0 ? images.map(imageAttachmentToContent) : undefined;
+
+			// Commands and bash commands never carry attachments; the editor was
+			// already cleared by submitValue(), so warn instead of dropping the
+			// images silently. Unknown `/...` text and bare `!`/`!!` (no command)
+			// fall through to the normal submit path and keep their images, so
+			// they must not warn.
+			const isBashCommand = text.startsWith("!") && text.slice(text.startsWith("!!") ? 2 : 1).trim().length > 0;
+			if (imageContent && (isBashCommand || this.isKnownSlashCommand(text))) {
+				this.showStatus("Attached images are ignored for slash/bash commands");
+			}
 
 			// Handle commands
 			if (text === "/settings") {
@@ -3032,6 +3082,11 @@ export class InteractiveMode {
 					if (this.session.isBashRunning) {
 						this.showWarning("A bash command is already running. Press Esc to cancel it first.");
 						this.editor.setText(text);
+						// submitValue() already stripped the markers, so re-attach the
+						// images to the restored draft.
+						for (const attachment of images ?? []) {
+							this.editor.addImage?.(attachment);
+						}
 						return;
 					}
 					this.editor.addToHistory?.(text);
@@ -3044,6 +3099,16 @@ export class InteractiveMode {
 
 			// Queue input during compaction (extension commands execute immediately)
 			if (this.session.isCompacting) {
+				if (imageContent) {
+					this.showStatus("Images cannot be queued while compaction is in progress");
+					// submitValue() already cleared the editor, so restore the draft
+					// (text plus re-attached images) for retry after compaction.
+					this.editor.setText(text);
+					for (const attachment of images ?? []) {
+						this.editor.addImage?.(attachment);
+					}
+					return;
+				}
 				if (this.isExtensionCommand(text)) {
 					this.editor.addToHistory?.(text);
 					this.editor.setText("");
@@ -3059,7 +3124,7 @@ export class InteractiveMode {
 			if (this.session.isStreaming) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
-				await this.session.prompt(text, { streamingBehavior: "steer" });
+				await this.session.prompt(text, { streamingBehavior: "steer", images: imageContent });
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
 				return;
@@ -3070,9 +3135,9 @@ export class InteractiveMode {
 			this.flushPendingBashComponents();
 
 			if (this.onInputCallback) {
-				this.onInputCallback(text);
+				this.onInputCallback(text, imageContent);
 			} else {
-				this.pendingUserInputs.push(text);
+				this.pendingUserInputs.push({ text, images: imageContent });
 			}
 			this.editor.addToHistory?.(text);
 		};
@@ -3417,11 +3482,45 @@ export class InteractiveMode {
 	/** Extract text content from a user message */
 	private getUserMessageText(message: Message): string {
 		if (message.role !== "user") return "";
-		const textBlocks =
-			typeof message.content === "string"
-				? [{ type: "text", text: message.content }]
-				: message.content.filter((c: { type: string }) => c.type === "text");
-		return textBlocks.map((c) => (c as { text: string }).text).join("");
+		const blocks =
+			typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
+		const textBlocks = blocks.filter((c: { type: string }) => c.type === "text");
+		const imageBlocks = blocks.filter((c: { type: string }) => c.type === "image");
+		const text = textBlocks.map((c) => (c as { text: string }).text).join("");
+		if (imageBlocks.length === 0) {
+			return text;
+		}
+		const labels = imageBlocks.map((_, i) => `[Image #${i + 1}]`).join(" ");
+		return text ? `${text} ${labels}` : labels;
+	}
+
+	/**
+	 * Render the image attachments of a user message inline when the terminal
+	 * supports an image protocol and the `showImages` setting is on. PNG
+	 * renders on both Kitty and iTerm2; other formats render on iTerm2 only
+	 * (Kitty requires PNG, and converting on the render path would churn the
+	 * transcript). Without a supported protocol the `[Image #N]` labels from
+	 * `getUserMessageText` remain the only representation.
+	 */
+	private addUserMessageImagesToChat(content: string | (TextContent | ImageContent)[]): void {
+		const blocks = typeof content === "string" ? [] : content.filter((c): c is ImageContent => c.type === "image");
+		if (blocks.length === 0) return;
+		const caps = getCapabilities();
+		if (!caps.images || !this.settingsManager.getShowImages()) return;
+
+		for (const block of blocks) {
+			if (!block.data || !block.mimeType) continue;
+			if (caps.images === "kitty" && block.mimeType !== "image/png") continue;
+			this.chatContainer.addChild(new Spacer(1));
+			this.chatContainer.addChild(
+				new Image(
+					block.data,
+					block.mimeType,
+					{ fallbackColor: (s: string) => theme.fg("userMessageText", s) },
+					{ maxWidthCells: this.settingsManager.getImageWidthCells() },
+				),
+			);
+		}
 	}
 
 	/** Show a managed-tool status update in the chat. */
@@ -3565,6 +3664,8 @@ export class InteractiveMode {
 						);
 						this.chatContainer.addChild(userComponent);
 					}
+					// Render attached images inline when the terminal supports it.
+					this.addUserMessageImagesToChat(message.content);
 					if (options?.populateHistory) {
 						this.editor.addToHistory?.(textContent);
 					}
@@ -3766,13 +3867,31 @@ export class InteractiveMode {
 	async getUserInput(): Promise<string> {
 		const queuedInput = this.pendingUserInputs.shift();
 		if (queuedInput !== undefined) {
-			return queuedInput;
+			return queuedInput.text;
 		}
 
 		return new Promise((resolve) => {
 			this.onInputCallback = (text: string) => {
 				this.onInputCallback = undefined;
 				resolve(text);
+			};
+		});
+	}
+
+	/**
+	 * Main-loop input that also carries image attachments. External callers of
+	 * `getUserInput()` keep the text-only signature.
+	 */
+	private async getInputWithImages(): Promise<{ text: string; images?: ImageContent[] }> {
+		const queuedInput = this.pendingUserInputs.shift();
+		if (queuedInput !== undefined) {
+			return queuedInput;
+		}
+
+		return new Promise((resolve) => {
+			this.onInputCallback = (text: string, images?: ImageContent[]) => {
+				this.onInputCallback = undefined;
+				resolve({ text, images });
 			};
 		});
 	}
@@ -3981,11 +4100,22 @@ export class InteractiveMode {
 	}
 
 	private async handleFollowUp(): Promise<void> {
-		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
-		if (!text) return;
+		// Capture attachments before any editor reset below.
+		const images = this.editor.getImages?.() ?? [];
+		const imageContent = images.length > 0 ? images.map(imageAttachmentToContent) : undefined;
+
+		// Strip registry-backed image markers (submitValue() does this for the
+		// Enter path; the follow-up path submits directly).
+		const rawText = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+		const text = (this.editor.stripImageMarkers?.(rawText) ?? rawText).trim();
+		if (!text && !imageContent) return;
 
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
+			if (imageContent) {
+				this.showStatus("Images cannot be queued while compaction is in progress");
+				return;
+			}
 			if (this.isExtensionCommand(text)) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
@@ -4001,14 +4131,14 @@ export class InteractiveMode {
 		if (this.session.isStreaming) {
 			this.editor.addToHistory?.(text);
 			this.editor.setText("");
-			await this.session.prompt(text, { streamingBehavior: "followUp" });
+			await this.session.prompt(text, { streamingBehavior: "followUp", images: imageContent });
 			this.updatePendingMessagesDisplay();
 			this.ui.requestRender();
 		}
 		// If not streaming, Alt+Enter acts like regular Enter (trigger onSubmit)
 		else if (this.editor.onSubmit) {
 			this.editor.setText("");
-			this.editor.onSubmit(text);
+			this.editor.onSubmit(text, images.length > 0 ? images : undefined);
 		}
 	}
 
@@ -4101,7 +4231,27 @@ export class InteractiveMode {
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
+	private togglePlannerMode(): void {
+		const next = this.session.getPlannerMode() === "plan" ? "build" : "plan";
+		this.session.setPlannerMode(next);
+		this.syncPlannerStatus();
+		this.showStatus(`Planner mode: ${next === "plan" ? "Plan (no code generation)" : "Build (full access)"}`);
+	}
+
+	private syncPlannerStatus(): void {
+		this.setExtensionStatus(
+			"planner",
+			this.session.getPlannerMode() === "plan"
+				? theme.fg("warning", "Agent: Plan")
+				: theme.fg("success", "Agent: Build"),
+		);
+	}
+
 	private async handleOpenExternalEditor(): Promise<void> {
+		if ((this.editor.getImages?.().length ?? 0) > 0) {
+			this.showStatus("Remove attached images before opening the external editor");
+			return;
+		}
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
 		this.ui.stop();
@@ -4279,6 +4429,56 @@ export class InteractiveMode {
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		return !!extensionRunner.getCommand(commandName);
+	}
+
+	/**
+	 * Whether the text is one of the built-in slash commands handled by the
+	 * submit handler (which never carry image attachments). Unknown `/...`
+	 * text falls through to the normal submit path and keeps its images, so
+	 * it must not be treated as a command here.
+	 */
+	private isKnownSlashCommand(text: string): boolean {
+		if (!text.startsWith("/")) return false;
+
+		const spaceIndex = text.indexOf(" ");
+		const name = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
+		const hasArg = spaceIndex !== -1 && text.slice(spaceIndex + 1).trim().length > 0;
+
+		switch (name) {
+			// Commands that take arguments match in the submit handler via
+			// `text.startsWith("/name ")` as well as the bare form.
+			case "model":
+			case "name":
+			case "login":
+			case "compact":
+				return true;
+			// Exact-match-only commands: with arguments they fall through to
+			// the normal submit path, so they are not known commands here.
+			case "settings":
+			case "scoped-models":
+			case "export":
+			case "import":
+			case "share":
+			case "copy":
+			case "session":
+			case "changelog":
+			case "hotkeys":
+			case "fork":
+			case "clone":
+			case "tree":
+			case "trust":
+			case "logout":
+			case "new":
+			case "reload":
+			case "debug":
+			case "arminsayshi":
+			case "dementedelves":
+			case "resume":
+			case "quit":
+				return !hasArg;
+			default:
+				return this.isExtensionCommand(text);
+		}
 	}
 
 	private async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
