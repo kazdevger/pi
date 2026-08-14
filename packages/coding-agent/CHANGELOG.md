@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- Fixed the footer agent-run timer only appearing after the first task of a session; it now shows from session start (live while streaming, frozen at the last task's total when idle).
 - Fixed managed-tool downloads delaying TUI startup and hiding diagnostics in fullscreen mode by mounting the TUI first and showing download progress and warnings inside it.
 - Fixed opening a model selector immediately after startup cancelling and restarting the in-progress model catalog refresh.
 - Fixed inherited GitHub Copilot login triggering API rate limits while enabling model policies by limiting concurrent policy updates ([#6187](https://github.com/earendil-works/pi/issues/6187)).

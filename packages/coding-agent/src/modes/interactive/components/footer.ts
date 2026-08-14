@@ -197,16 +197,11 @@ export class FooterComponent implements Component {
 		statsParts.push(contextPercentStr);
 
 		// Add running-task timer after the context window indicator.
-		// The timer is always shown once a task has run: live while streaming,
-		// frozen at the most recent task's total when idle.
-		const elapsedMs = this.session.agentRunElapsedMs;
-		if (elapsedMs !== undefined) {
-			statsParts.push(formatElapsedTime(elapsedMs));
-			if (this.session.isStreaming) {
-				this.ensureRunTickTimer();
-			} else {
-				this.stopRunTickTimer();
-			}
+		// Shown from session start (0s), live while streaming, and frozen at
+		// the most recent task's total when idle.
+		statsParts.push(formatElapsedTime(this.session.agentRunElapsedMs ?? 0));
+		if (this.session.isStreaming) {
+			this.ensureRunTickTimer();
 		} else {
 			this.stopRunTickTimer();
 		}

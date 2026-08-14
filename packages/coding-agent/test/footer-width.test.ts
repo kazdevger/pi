@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
@@ -136,7 +137,7 @@ describe("formatCwdForFooter", () => {
 
 	it("abbreviates the home directory and descendants", () => {
 		expect(formatCwdForFooter("/home/user", "/home/user")).toBe("~");
-		expect(formatCwdForFooter("/home/user/project", "/home/user")).toBe("~/project");
+		expect(formatCwdForFooter("/home/user/project", "/home/user")).toBe(`~${sep}project`);
 	});
 });
 
@@ -286,12 +287,12 @@ describe("FooterComponent width handling", () => {
 		expect(statsLine).toContain("12.3%/200k (auto) 3m:12s");
 	});
 
-	it("omits the timer before any task has run", () => {
+	it("shows 0s before any task has run", () => {
 		const session = createSession({ sessionName: "", streaming: false });
 		const footer = new FooterComponent(session, createFooterData(1), createFakeUi());
 
 		const statsLine = stripAnsi(footer.render(120)[1]);
-		expect(statsLine).not.toMatch(/\(auto\)\s+(\d+s|\d+m:\d+s|\d+h:\d+m:\d+s)/);
+		expect(statsLine).toContain("12.3%/200k (auto) 0s");
 	});
 
 	it("keeps showing the elapsed time of the most recent task when idle", () => {
