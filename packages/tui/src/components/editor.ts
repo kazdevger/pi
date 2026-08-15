@@ -36,9 +36,9 @@ const IMAGE_MARKER_REGEX = /\[Image #(\d+)\]/g;
 const IMAGE_MARKER_SINGLE = /^\[Image #(\d+)\]$/;
 
 /** ANSI SGR for image attachment markers (orange), applied at render time only. */
-const IMAGE_MARKER_COLOR = "\x1b[38;5;208m";
+export const IMAGE_MARKER_COLOR = "\x1b[38;5;208m";
 /** ANSI SGR restoring the default foreground color. */
-const ANSI_RESET_FOREGROUND = "\x1b[39m";
+export const ANSI_RESET_FOREGROUND = "\x1b[39m";
 
 /** Check if a segment is an image marker (i.e. was merged by segmentWithMarkers). */
 function isImageMarker(segment: string): boolean {
@@ -1146,19 +1146,16 @@ export class Editor implements Component, Focusable {
 	}
 
 	/**
-	 * Wrap registry-backed `[Image #N]` markers in the marker color (orange).
-	 * Rendering-only: the stored text stays plain so marker detection and
-	 * submitted text are unaffected. Manually typed `[Image #N]` text without
-	 * a registry entry is left as plain text.
+	 * Wrap `[Image #N]` markers in the marker color (orange). Rendering-only:
+	 * the stored text stays plain so marker detection and submitted text are
+	 * unaffected. Markers are colored regardless of whether a matching
+	 * attachment is registered, so pasted, typed, and restored text all look
+	 * alike in the editor.
 	 */
 	private colorizeImageMarkers(text: string): string {
-		if (!text.includes("[Image #") || this.images.size === 0) {
-			return text;
-		}
-		return text.replace(IMAGE_MARKER_REGEX, (fullMatch, idGroup) =>
-			this.images.has(Number.parseInt(idGroup, 10))
-				? `${IMAGE_MARKER_COLOR}${fullMatch}${ANSI_RESET_FOREGROUND}`
-				: fullMatch,
+		return text.replace(
+			IMAGE_MARKER_REGEX,
+			(fullMatch) => `${IMAGE_MARKER_COLOR}${fullMatch}${ANSI_RESET_FOREGROUND}`,
 		);
 	}
 

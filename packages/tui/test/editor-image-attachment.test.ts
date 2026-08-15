@@ -338,14 +338,12 @@ describe("Editor image marker rendering", () => {
 		assert.ok(rendered.includes(`${ORANGE}[Image #1]${RESET_FG}`), `got: ${rendered}`);
 	});
 
-	it("does not color manually typed markers without a registry entry", () => {
+	it("colors manually typed markers even without a registry entry", () => {
 		const editor = new Editor(createTestTUI(), defaultEditorTheme);
-		editor.addImage(makeAttachment(1));
-		editor.handleInput(" see [Image #9] please");
+		editor.handleInput("see [Image #9] please");
 
 		const rendered = editor.render(80).join("\n");
-		assert.ok(rendered.includes(`${ORANGE}[Image #1]${RESET_FG}`), `got: ${rendered}`);
-		assert.ok(!rendered.includes(`${ORANGE}[Image #9]`), `got: ${rendered}`);
+		assert.ok(rendered.includes(`${ORANGE}[Image #9]${RESET_FG}`), `got: ${rendered}`);
 	});
 
 	it("keeps stored text uncolored", () => {

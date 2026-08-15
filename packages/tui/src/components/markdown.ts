@@ -3,6 +3,7 @@ import { renderLatex } from "../latex.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { ANSI_RESET_FOREGROUND, IMAGE_MARKER_COLOR } from "./editor.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -140,6 +141,23 @@ const LATEX_MARKDOWN_EXTENSIONS: readonly TokenizerExtension[] = [
 			return indices.length > 0 ? Math.min(...indices) : undefined;
 		},
 		tokenizer: tokenizeInlineLatex,
+	},
+	{
+		name: "imageMarker",
+		level: "inline",
+		start(source) {
+			const index = source.indexOf("[Image #");
+			return index >= 0 ? index : undefined;
+		},
+		tokenizer(src) {
+			// Skip markers that open a link (`[Image #1](url)` / `[Image #1][ref]`)
+			// so link/image parsing is unchanged.
+			const match = /^\[Image #(\d+)\](?!\(|\[)/.exec(src);
+			if (!match) {
+				return undefined;
+			}
+			return { type: "imageMarker", raw: match[0], text: match[0] };
+		},
 	},
 ];
 
@@ -651,6 +669,11 @@ export class Markdown implements Component {
 					result += applyTextWithNewlines(rendered);
 					break;
 				}
+
+				case "imageMarker":
+					// Image attachment markers render orange to stand out from plain text.
+					result += `${IMAGE_MARKER_COLOR}${token.raw}${ANSI_RESET_FOREGROUND}${stylePrefix}`;
+					break;
 
 				case "escape":
 					result += applyTextWithNewlines(this.options.preserveBackslashEscapes ? token.raw : token.text);

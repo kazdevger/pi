@@ -10,7 +10,8 @@
 
 ### Changed
 
-- Changed image attachment markers (`[Image #N]`) to render in orange in the editor so they stand out from plain text; stored and submitted text is unchanged, and manually typed markers without an attachment stay uncolored.
+- Changed image attachment markers (`[Image #N]`) to render in orange in the editor so they stand out from plain text; stored and submitted text is unchanged, and markers color regardless of whether a matching attachment is registered (pasted, typed, and restored text alike).
+- Changed `[Image #N]` markers in markdown-rendered content (e.g. image labels in user messages) to render in orange via a dedicated inline tokenizer, without affecting link parsing or code spans.
 - Reduced alternate-screen per-frame allocation churn roughly 9-18x by painting full-width layout rows as direct line references instead of recompositing every visible row through ANSI/grapheme segmentation on each frame.
 
 ### Fixed

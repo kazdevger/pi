@@ -1664,4 +1664,42 @@ bar`,
 			assert.strictEqual(partial.render(80).length, complete.render(80).length);
 		});
 	});
+
+	describe("Image attachment markers", () => {
+		const ORANGE = "\x1b[38;5;208m";
+		const RESET_FG = "\x1b[39m";
+
+		afterEach(() => {
+			resetCapabilitiesCache();
+		});
+
+		it("renders [Image #N] markers in orange", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
+			const markdown = new Markdown("see [Image #1] and [Image #2]", 0, 0, defaultMarkdownTheme);
+
+			const joined = markdown.render(80).join("\n");
+			assert.ok(joined.includes(`${ORANGE}[Image #1]${RESET_FG}`), `got: ${joined}`);
+			assert.ok(joined.includes(`${ORANGE}[Image #2]${RESET_FG}`), `got: ${joined}`);
+		});
+
+		it("leaves [Image #N] links uncolored so link parsing is unchanged", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
+			const markdown = new Markdown("[Image #1](https://example.com)", 0, 0, defaultMarkdownTheme);
+
+			const lines = markdown.render(80);
+			const joined = lines.join("\n");
+			const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "")).join(" ");
+			assert.ok(!joined.includes(`${ORANGE}[Image #1]`), `got: ${joined}`);
+			assert.ok(plain.includes("Image #1"), "Should contain link text");
+			assert.ok(plain.includes("(https://example.com)"), "Should show URL in parentheses");
+		});
+
+		it("does not color markers inside code spans", () => {
+			const markdown = new Markdown("`[Image #1]`", 0, 0, defaultMarkdownTheme);
+
+			const joined = markdown.render(80).join("\n");
+			assert.ok(!joined.includes(ORANGE), `got: ${joined}`);
+			assert.ok(joined.includes("[Image #1]"), `got: ${joined}`);
+		});
+	});
 });
