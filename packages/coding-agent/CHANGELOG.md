@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- Fixed Ctrl+V image paste not working on Windows Terminal: the terminal consumes the press, so pi now also binds Ctrl+V (in addition to Alt+V) and detects the forwarded key release (Windows Terminal 1.25+) to probe the clipboard for an image, skipping the text fallback so terminal-handled text paste is not duplicated.
 - Fixed the footer agent-run timer only appearing after the first task of a session; it now shows from session start (live while streaming, frozen at the last task's total when idle).
 - Fixed managed-tool downloads delaying TUI startup and hiding diagnostics in fullscreen mode by mounting the TUI first and showing download progress and warnings inside it.
 - Fixed opening a model selector immediately after startup cancelling and restarting the in-progress model catalog refresh.

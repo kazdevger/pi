@@ -165,7 +165,7 @@ The editor can be temporarily replaced by other UI, like built-in `/settings` or
 | Path completion | Tab to complete paths |
 | Multi-line | Shift+Enter (or Ctrl+Enter on Windows Terminal) |
 | External editor | Ctrl+G opens `externalEditor`, `$VISUAL`, `$EDITOR`, Notepad on Windows, or `nano` elsewhere |
-| Clipboard | Ctrl+V to paste an image or text (Alt+V on Windows), or drag images onto terminal |
+| Clipboard | Ctrl+V to paste an image or text (Alt+V also works on Windows), or drag images onto terminal |
 | Images | Pasted images attach to the current message as `[Image #1]`, `[Image #2]`, ... markers; they are compressed on paste and sent to the model with the message (PNG-only inline rendering on Kitty terminals) |
 | Bash commands | `!command` runs and sends output to LLM, `!!command` runs without sending |
 

@@ -1,4 +1,4 @@
-import { Editor, type EditorOptions, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import { Editor, type EditorOptions, type EditorTheme, isKeyRelease, parseKey, type TUI } from "@earendil-works/pi-tui";
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
 
 /**
@@ -8,12 +8,20 @@ export class CustomEditor extends Editor {
 	private keybindings: KeybindingsManager;
 	public actionHandlers: Map<AppKeybinding, () => void> = new Map();
 
+	// Opt in to key releases so paste keys that Windows Terminal swallows on
+	// press (Ctrl+V) can be detected via the forwarded release.
+	wantsKeyRelease = true;
+
 	// Special handlers that can be dynamically replaced
 	public onEscape?: () => void;
 	public onCtrlD?: () => void;
-	public onPasteImage?: () => void;
+	/** Paste handler. `imageOnly` skips the text fallback (release-triggered paste). */
+	public onPasteImage?: (imageOnly?: boolean) => void;
 	/** Handler for extension-registered shortcuts. Returns true if handled. */
 	public onExtensionShortcut?: (data: string) => boolean;
+
+	/** Key identity of the last press-triggered paste, for press/release dedupe. */
+	private lastPastePressKey: string | undefined;
 
 	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, options?: EditorOptions) {
 		super(tui, theme, options);
@@ -28,6 +36,11 @@ export class CustomEditor extends Editor {
 	}
 
 	handleInput(data: string): void {
+		// Ignore key releases except the paste key (press handling unchanged).
+		if (isKeyRelease(data) && !this.keybindings.matches(data, "app.clipboard.pasteImage")) {
+			return;
+		}
+
 		// Check extension-registered shortcuts first
 		if (this.onExtensionShortcut?.(data)) {
 			return;
@@ -35,7 +48,18 @@ export class CustomEditor extends Editor {
 
 		// Check for clipboard paste keybinding
 		if (this.keybindings.matches(data, "app.clipboard.pasteImage")) {
-			this.onPasteImage?.();
+			if (isKeyRelease(data)) {
+				// A matching press was consumed by the terminal (Windows Terminal
+				// Ctrl+V), so probe the clipboard for an image. Text paste is left
+				// to the terminal and must not run here, or pasted text would be
+				// inserted twice.
+				if (parseKey(data) !== this.lastPastePressKey) {
+					this.onPasteImage?.(true);
+				}
+			} else {
+				this.lastPastePressKey = parseKey(data);
+				this.onPasteImage?.();
+			}
 			return;
 		}
 

@@ -2653,7 +2653,7 @@ export class InteractiveMode {
 					customEditor.onCtrlD = () => this.defaultEditor.onCtrlD?.();
 				}
 				if (!customEditor.onPasteImage) {
-					customEditor.onPasteImage = () => this.defaultEditor.onPasteImage?.();
+					customEditor.onPasteImage = (imageOnly?: boolean) => this.defaultEditor.onPasteImage?.(imageOnly);
 				}
 				if (!customEditor.onExtensionShortcut) {
 					customEditor.onExtensionShortcut = (data: string) => this.defaultEditor.onExtensionShortcut?.(data);
@@ -2860,8 +2860,8 @@ export class InteractiveMode {
 		// attached as `[Image #N]` markers; a file path is only the fallback for
 		// editors without attachment support. Otherwise, paste plain text from
 		// the system clipboard.
-		this.defaultEditor.onPasteImage = () => {
-			void this.handleClipboardPaste();
+		this.defaultEditor.onPasteImage = (imageOnly?: boolean) => {
+			void this.handleClipboardPaste({ imageOnly });
 		};
 	}
 
@@ -2879,7 +2879,7 @@ export class InteractiveMode {
 		}
 	}
 
-	private async handleClipboardPaste(): Promise<void> {
+	private async handleClipboardPaste(options?: { imageOnly?: boolean }): Promise<void> {
 		try {
 			const image = await readClipboardImage();
 			if (image) {
@@ -2903,6 +2903,12 @@ export class InteractiveMode {
 
 				this.editor.insertTextAtCursor?.(filePath);
 				this.ui.requestRender();
+				return;
+			}
+
+			if (options?.imageOnly) {
+				// Release-triggered paste (the terminal consumed the press): only
+				// images are probed; text paste is handled by the terminal.
 				return;
 			}
 

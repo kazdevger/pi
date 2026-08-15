@@ -324,3 +324,36 @@ describe("Editor image attachments", () => {
 		assert.deepStrictEqual(editor.getCursor(), { line: 0, col: pasteStart });
 	});
 });
+
+describe("Editor image marker rendering", () => {
+	const ORANGE = "\x1b[38;5;208m";
+	const RESET_FG = "\x1b[39m";
+
+	it("renders registered image markers in orange", () => {
+		const editor = new Editor(createTestTUI(), defaultEditorTheme);
+		editor.handleInput("see ");
+		editor.addImage(makeAttachment(1));
+
+		const rendered = editor.render(80).join("\n");
+		assert.ok(rendered.includes(`${ORANGE}[Image #1]${RESET_FG}`), `got: ${rendered}`);
+	});
+
+	it("does not color manually typed markers without a registry entry", () => {
+		const editor = new Editor(createTestTUI(), defaultEditorTheme);
+		editor.addImage(makeAttachment(1));
+		editor.handleInput(" see [Image #9] please");
+
+		const rendered = editor.render(80).join("\n");
+		assert.ok(rendered.includes(`${ORANGE}[Image #1]${RESET_FG}`), `got: ${rendered}`);
+		assert.ok(!rendered.includes(`${ORANGE}[Image #9]`), `got: ${rendered}`);
+	});
+
+	it("keeps stored text uncolored", () => {
+		const editor = new Editor(createTestTUI(), defaultEditorTheme);
+		editor.handleInput("see ");
+		editor.addImage(makeAttachment(1));
+
+		assert.strictEqual(editor.getText(), "see [Image #1]");
+		assert.ok(!editor.getText().includes("\x1b["));
+	});
+});

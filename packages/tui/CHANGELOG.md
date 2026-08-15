@@ -10,6 +10,7 @@
 
 ### Changed
 
+- Changed image attachment markers (`[Image #N]`) to render in orange in the editor so they stand out from plain text; stored and submitted text is unchanged, and manually typed markers without an attachment stay uncolored.
 - Reduced alternate-screen per-frame allocation churn roughly 9-18x by painting full-width layout rows as direct line references instead of recompositing every visible row through ANSI/grapheme segmentation on each frame.
 
 ### Fixed

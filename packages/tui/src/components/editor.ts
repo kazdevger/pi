@@ -35,6 +35,11 @@ const IMAGE_MARKER_REGEX = /\[Image #(\d+)\]/g;
 /** Non-global version for single-segment testing. */
 const IMAGE_MARKER_SINGLE = /^\[Image #(\d+)\]$/;
 
+/** ANSI SGR for image attachment markers (orange), applied at render time only. */
+const IMAGE_MARKER_COLOR = "\x1b[38;5;208m";
+/** ANSI SGR restoring the default foreground color. */
+const ANSI_RESET_FOREGROUND = "\x1b[39m";
+
 /** Check if a segment is an image marker (i.e. was merged by segmentWithMarkers). */
 function isImageMarker(segment: string): boolean {
 	return IMAGE_MARKER_SINGLE.test(segment);
@@ -640,6 +645,9 @@ export class Editor implements Component, Focusable {
 			const padding = " ".repeat(Math.max(0, contentWidth - lineVisibleWidth));
 			const lineRightPadding = cursorInPadding ? rightPadding.slice(1) : rightPadding;
 
+			// Color image attachment markers so they stand out from plain text.
+			displayText = this.colorizeImageMarkers(displayText);
+
 			// Render the line (no side borders, just horizontal lines above and below)
 			result.push(`${leftPadding}${displayText}${padding}${lineRightPadding}`);
 		}
@@ -1135,6 +1143,23 @@ export class Editor implements Component, Focusable {
 		const id = this.imageCounter;
 		this.images.set(id, attachment);
 		this.insertTextAtCursorInternal(`[Image #${id}]`);
+	}
+
+	/**
+	 * Wrap registry-backed `[Image #N]` markers in the marker color (orange).
+	 * Rendering-only: the stored text stays plain so marker detection and
+	 * submitted text are unaffected. Manually typed `[Image #N]` text without
+	 * a registry entry is left as plain text.
+	 */
+	private colorizeImageMarkers(text: string): string {
+		if (!text.includes("[Image #") || this.images.size === 0) {
+			return text;
+		}
+		return text.replace(IMAGE_MARKER_REGEX, (fullMatch, idGroup) =>
+			this.images.has(Number.parseInt(idGroup, 10))
+				? `${IMAGE_MARKER_COLOR}${fullMatch}${ANSI_RESET_FOREGROUND}`
+				: fullMatch,
+		);
 	}
 
 	/**
